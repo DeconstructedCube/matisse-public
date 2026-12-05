@@ -56,10 +56,24 @@ for cand in "$HOME/rish" "$HOME/rish/rish" "/sdcard/Download/rish" "/storage/emu
     break
   fi
 done
-[ -n "$RISH" ] || die "rish not found. Export rish from the Shizuku app to ~/rish first."
+[ -n "$RISH" ] || die "rish not found. Export rish + rish_shizuku.dex from Shizuku to ~/ (or run bash tools/setup_termux.sh)."
 RISH_DIR="$(dirname "$RISH")"
-chmod +x "$RISH" 2>/dev/null || true
-
+case "$RISH_DIR" in
+  /sdcard*|/storage*)
+    STAGE_RISH_DIR="$HOME/.cache/matisse_rish"
+    mkdir -p "$STAGE_RISH_DIR"
+    cp -f "$RISH_DIR/rish" "$STAGE_RISH_DIR/rish"
+    if [ -f "$RISH_DIR/rish_shizuku.dex" ]; then
+      chmod 600 "$STAGE_RISH_DIR/rish_shizuku.dex" 2>/dev/null || true
+      cp -f "$RISH_DIR/rish_shizuku.dex" "$STAGE_RISH_DIR/rish_shizuku.dex"
+      chmod 400 "$STAGE_RISH_DIR/rish_shizuku.dex"
+    fi
+    RISH_DIR="$STAGE_RISH_DIR"
+    RISH="$STAGE_RISH_DIR/rish"
+    ;;
+esac
+chmod 700 "$RISH" 2>/dev/null || true
+[ ! -f "$RISH_DIR/rish_shizuku.dex" ] || chmod 400 "$RISH_DIR/rish_shizuku.dex" 2>/dev/null || true
 parse_uint() {
   local val
   val="$(printf '%s' "$1" | tr -d ' \r\n')"
@@ -143,6 +157,8 @@ KO_LOCAL="${MATISSE_KO_BIN:-$REPO/ko_patched/v330_emptyver.ko}"
 FDSHIELD_LOCAL="$REPO/tools/fdshield.sh"
 KSUGO_LOCAL="$REPO/tools/ksu_go.sh"
 
+command -v make >/dev/null 2>&1 || die "make not found. Run: bash tools/setup_termux.sh (or pkg install -y clang make)"
+command -v clang >/dev/null 2>&1 || die "clang not found. Run: bash tools/setup_termux.sh (or pkg install -y clang make)"
 log "Ensuring preload.so is up to date..."
 make -C "$REPO/payload_src/mt87_build"
 [ -f "$PRELOAD_LOCAL" ] || die "Failed to build $PRELOAD_LOCAL"

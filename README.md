@@ -25,6 +25,14 @@
 
 ## 三、使用方法（Termux）
 
+### 0. 全新 Termux 一键准备（仅首装执行一次）
+
+全新安装的 Termux（仅带 `git`）缺少 `clang` 与 `make`，先执行一次初始化脚本自动安装编译链并整理 `rish` 权限：
+
+```bash
+bash tools/setup_termux.sh
+```
+
 ### 1. 环境与编译自检（零内核写入）
 
 ```bash
@@ -32,7 +40,6 @@ bash ksu_persist.sh --preflight
 ```
 
 该命令会自动校验 Shizuku (`rish`) 连通性、目标机型/内核版本，并在 `payload_src/mt87_build` 下使用 Termux `clang` 编译 `preload.so`。
-
 ### 2. 执行模块装载流程
 ```bash
 bash ksu_persist.sh
@@ -53,13 +60,13 @@ ksu_persist.sh              主执行脚本（环境门禁 / 自动构建 / 部�
 payload_src/mt87_build/     核心动态库源码与 Makefile（支持 Termux clang 原生直接编译）
 ko_patched/                 适配 5.10.209 (android12-5.10) 的 KernelSU LKM 模块变体
 tools/
+  setup_termux.sh           全新 Termux 环境一键初始化（安装 clang/make、配置 rish 权限并编译）
   termux_one_round.sh       ksu_persist.sh 的快捷调用入口
   ksu_go.sh                 uid=0 达成后由 preload.so 自动触发的策略修补与 ksud 装载脚本
   fdshield.sh               文件描述符占位脚本（保护低号 FD 3..60 不被内部 pipe/clone 冲掉）
   pstore_grab.sh            通过 Shizuku 提取 /sys/fs/pstore 崩溃日志
   elfinspect.py             静态检查 .ko 模块 ELF 段表与 modinfo
   sched_probe_device.sh     设备端 cgroup 与调度延迟探测脚本
-evidence/                   历史内核异常日志摘录
 ```
 
 ---
