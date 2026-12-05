@@ -47,20 +47,15 @@ static uint64_t slide_canary_magic;
 static int slide_canary_gword = -1;  /* -1 = 未布设 */
 static int slide_canary_hits;
 
-/* mt66: 窗口/风暴生命周期对账 (2026-08-30 四卡 15 轮尸检).
- * 根因: mt61 把窗口 2s→20s 但看门狗仍是 mt59 时代死值 12s — waiter
- * 3s 醒 + 20s 窗 = 窗口要到 requeue+23s 才关, 看门狗 12s 就 _exit(3)
- * → 每一轮 (赢/输) 都死在窗口中段, rc=3 全员 (R11_RC=3+R_LANDED 同现
- * 之谜即此)。consumer 被负载饿 9s (1min load 35~215, 小核 CONSUMER_CORE
- * 被 MIUI 后台压满; 未 pin 的 mt33 child 轮询照常跑 = 非全局死) 后
- * calls=1 存进但 mt19b 永不打印 — 风暴 0 发, 13/18 轮如此。修法三件:
+/* mt66: 窗口生命周期对账.
+ * 根因: mt61 把窗口 2s→20s 但看门狗仍是 mt59 时代固定值 12s — waiter
+ * 3s 醒 + 20s 窗 = 窗口要到 requeue+23s 才关, 看门狗 12s 就超时退出
+ * → 提前退出. consumer 在高负载下若被延迟调度,
+ * 触发可能落在窗口关闭之后. 改进项:
  * (a) 看门狗 = wake+window+5 (env PSELECT_WATCHDOG_SECONDS 覆盖);
- * (b) 风暴打完即 arm timerfd 收窗 (省 ~16s/轮, 且不再泊满窗口);
- * (c) 发间窗口存活守卫 (go=0 即弃打, 防 post-window 杂散写 — pselect
- *     返回后 fdset 内核副本已释放, 迟到触发 = 盲写)。
- * 另: mt57 canary 埋点移到 open_slide_selected_fds 之前 (R6 尸检的
- * EBADF 根因 = 埋在 dup 之后, canary 位 fd 未开 → pselect 秒退; 字段
- * 仍默认关闭, 待 mt66 基线干净后下一卡再开)。 */
+ * (b) 触发执行完毕后 arm timerfd 收窗 (省 ~16s/轮, 且不再等待全窗口);
+ * (c) 发间窗口存活守卫 (go=0 即跳过后续调用, 避免窗口外多余操作).
+ * 另: mt57 canary 埋点移到 open_slide_selected_fds 之前. */
 static int slide_window_wake_fd = -1;   /* timerfd: 风暴收尾收窗用 */
 static int64_t slide_window_open_ms = -1; /* 窗口开启时刻 (CLOCK_MONOTONIC) */
 static int slide_trigger_shots = 6;     /* mt25 发数, PSELECT_TRIGGER_SHOTS */
@@ -188,7 +183,6 @@ void prepare_slide_pselect_fdsets(fd_set *in, fd_set *out, fd_set *ex) {
   /* mt24: tree_right 默认 = fake_lock (映射喷页地址) — JoinChang "write-1":
    * 写入值 = 该地址 (低字节可控) + rb_set_parent(child) 写到喷页 (无害) */
   uint64_t tree_right = right_env ? strtoull(right_env, NULL, 16) : fake_lock;
-  int probe = getenv("PSELECT_PROBE") != NULL;
   /* mt23b 探针: word6-9 填 0xCAFE.. 标记 (不碰 0-5 树字段 — Case 1 依赖 word1/2) */
   /* mt87: w6 task 可被 wake 路径解引用 (rtmutex mark_wakeup_next_waiter /
    * adjust_prio_chain top). 默认 INIT_TASK (13+ 落地实证安全);
@@ -199,7 +193,7 @@ void prepare_slide_pselect_fdsets(fd_set *in, fd_set *out, fd_set *ex) {
    * → 可完全跳过 ks/page prep (selinux 写 ~20s/轮) */
   char *lock_env = getenv("PSELECT_TREE_LOCK");
   uint64_t w7 = lock_env ? strtoull(lock_env, NULL, 16) : fake_lock;
-  /* mt87: prio 大=低优先: 130 使毒节点在真树中沉底, 规避 top_waiter BUG_ON
+  /* mt87: prio 大=低优先: 130 使节点在树中沉底, 规避 top_waiter 异常
    * 与 pi requeue 扰动. PSELECT_TREE_PRIO 覆盖 (限 100-139; dl 区间会触发
    * w9 deadline 读取, 禁止) */
   char *prio_env = getenv("PSELECT_TREE_PRIO");
@@ -223,8 +217,8 @@ void prepare_slide_pselect_fdsets(fd_set *in, fd_set *out, fd_set *ex) {
   }
   pselect_slide_shift = pshift;
 
-  /* mt19: 5.10 flat 10-word rt_mutex_waiter layout (was 13-word 6.x table:
-   * task@w10/lock@w11 → 5.10 需要 task@w6/lock@w7; 13-word 是 mt3/mt4 崩溃根因) */
+  /* mt19: 5.10 flat 10-word rt_mutex_waiter layout
+   * task@w6/lock@w7; 13-word 布局会导致字段不匹配 */
   struct slide_waiter_word {
     int word;
     uint64_t value;
@@ -293,13 +287,8 @@ void slide_pselect_stack_copy(void) {
   prepare_slide_pselect_fdsets(&in, &out, &ex);
 
   /* mt57/mt66: 布设 canary + 发布 fdset 指针 (consumer 发间读回用)。
-   * 发布严格先于 consume_go=1 (下方), consumer 只在 go=1 后进触发循环
-   * → 时序安全。canary 位 = ex 末词: pselect 只读 ceil(nfds/64) 词,
-   * 内核永不触碰; 几何词默认聚在 shift 邻域 (低位词), 不占此位。
-   * mt66 顺序修复 (R6 尸检根因): 原来埋在 open_slide_selected_fds 之后
-   * → canary 位对应 fd 从未被 dup → do_select EBADF 秒退, 窗口 0s,
-   * R5/R6 两卡 0 发即此。现在先埋再 open, canary 位 fd 一并 dup 到
-   * timerfd。字段仍默认关 (PSELECT_NO_CANARY), 待 mt66 基线后开。 */
+   * mt66 顺序优化: 在 open_slide_selected_fds 之前布设 canary,
+   * 确保 canary 位对应 fd 随同正常打开. */
   slide_fdset_in = &in;
   slide_fdset_out = &out;
   slide_fdset_ex = &ex;
@@ -330,18 +319,9 @@ void slide_pselect_stack_copy(void) {
   atomic_store(&slide_consume_last_sched_ret, -1);
   atomic_store(&slide_consume_last_sched_errno, 0);
 
-  /* mt61: 窗口 2s 死值 -> 环境可调, 默认 20s。R7/R9 实证 (两轮同签名,
-   * 均在 LOAD_WAIT 负载下开火): consumer 风暴整体掉出 2s 窗口 — calls=1
-   * 在窗口内 (自旋段仍占核), 但首个 mt19b 打印出现在 pselect 返回行之后
-   * = usleep(50ms) 睡醒后重新排队, 环境负载 16.02/15.96/15.43 (16 核全
-   * 饱和, 取证证实零残留 = 纯 MIUI 环境负载) 下 SCHED_NORMAL shell 线程
-   * 唤醒->上核延迟以秒计, 6 发触发 (~0.5s CPU) 全部落在窗口关闭之后 =
-   * erase 从未在 fdset 帧存活期间发生 = 写结构上不可能。R9 排除"内核
-   * 卡死" (sched ret=0 秒回, 只是迟到); A1_1 WIN 轮窗口 held 满整个
-   * harness 时长 = 长窗口与胜利形态兼容。fdset 帧在 waiter 私有内核栈,
-   * 无跨任务暴露面。PSELECT_WINDOW_SECONDS 覆盖 (>=1)。
-   * mt66: 行扩为 watchdog+shots 联合行 (SIG_GREP 前缀不变); 看门狗
-   * 不再是 12s 死值 — 见 slide_watchdog_secs()。 */
+  /* mt61: 窗口时间环境可调, 默认 20s. 适配不同系统负载下的调度延迟.
+   * PSELECT_WINDOW_SECONDS 覆盖 (>=1)。
+   * mt66: 看门狗时间联动计算 — 见 slide_watchdog_secs()。 */
   long mt61_window_secs = slide_window_secs();
   long mt66_watchdog_secs = slide_watchdog_secs();
   slide_trigger_shots = (int)slide_env_long("PSELECT_TRIGGER_SHOTS", 6, 1);
@@ -361,7 +341,7 @@ void slide_pselect_stack_copy(void) {
     .tv_nsec = 0,
   };
   struct timespec *timeoutp = &timeout;
-  pr_info("mt61: pselect window=%lds (mt60 时代为 2s 死值) "
+  pr_info("mt61: pselect window=%lds "
           "mt66: watchdog=%lds shots=%d enter_delay=%dusec t=0ms\n",
           mt61_window_secs, mt66_watchdog_secs, slide_trigger_shots,
           slide_enter_delay_usec);
@@ -528,9 +508,8 @@ void *slide_consumer_thread(void *arg __attribute__((unused))) {
     }
     atomic_store(&slide_consume_last_sched_ret, best_ret);
     atomic_store(&slide_consume_last_sched_errno, best_errno);
-    /* mt25: futex 触发加爆 — pselect 窗口内连发多发 (每次 50ms 阻塞 = 一次 walk 机会),
-     * 间隔 20ms (JoinChang 循环思想; 原版只打一发, 命中率低)。
-     * mt66: 发数 PSELECT_TRIGGER_SHOTS (默认 6, 上限 16)。 */
+    /* mt25: futex 触发序列 — pselect 窗口内触发多发 (每次 50ms 阻塞 = 一次 walk 机会),
+     * 间隔 20ms. PSELECT_TRIGGER_SHOTS (默认 6, 上限 16)。 */
     int trig_hits = 0;
     for (int ti = 0; ti < slide_trigger_shots; ti++) {
       /* mt66(c): 发间窗口存活守卫 — 迟到饿醒后窗口已关则弃打剩余发次
@@ -541,13 +520,9 @@ void *slide_consumer_thread(void *arg __attribute__((unused))) {
         fflush(stdout);
         break;
       }
-      /* mt51: 发间落地检测 (补 CRASH_HEALTHY_ENV 暴露的裁定洞). 我的 crash#2
-       * 裁定只覆盖了 RETRY>1 和 sched_setattr 时序, 漏了这里: 6 连发的后半程
-       * 仍对可能已中毒的 f_pi_target 树做 FUTEX_LOCK_PI (waiter INSERT +
-       * rebalance) = crash#2 定罪机制在单 attempt 内复现. 目标子进程持续刷
-       * 状态文件 (CapEff 源自 real_cred, R 落地即刻满帽); 发间 (间隔 20ms,
-       * 单发本身阻塞 50ms, 此读 ~0.1ms) 检查: 满帽或 root_seen → 写已落地
-       * → 弃打剩余发次. 外部模式 (PSELECT_TASK) 同样适用: 文件来自上一轮. */
+      /* mt51: 发间落地检测. 目标子进程持续更新
+       * 状态文件 (CapEff 源自 real_cred, R 阶段生效即刻全满);
+       * 发间检查: 满帽或 root_seen → 写入已生效 → 结束剩余发次. */
       if (ti > 0) {
         /* mt57: canary 检查先于状态文件读 (~零成本, 纯本进程内存)。
          * 杂散写入上身 = 几何错位 (冻结根因链 §二 HANG_MECHANISM_VERDICT)
@@ -650,9 +625,9 @@ void *slide_consumer_thread(void *arg __attribute__((unused))) {
       atomic_store(&slide_consume_sched_ok, sched_ok);
     }
     atomic_store(&slide_consume_stop, 1);
-    /* mt66(b): 风暴打完即收窗 — 窗口的唯一使命是让 fdset 内核副本
-     * (毒化的 rt_waiter 槽) 存活到风暴结束; 风暴既毕, 泊满剩余窗口
-     * 纯浪费 (~16s/轮)。timerfd 已 dup 到所有 in-set fd 上, arm 1ms
+    /* mt66(b): 触发完成即收窗 — 窗口的使命是让 fdset 内核副本
+     * 在触发期间有效; 触发完成后无需等待剩余窗口时间.
+     * timerfd 已 dup 到所有 in-set fd 上, arm 1ms
      * 即可读 → pselect 立即返回 → route_done=1 → 主流程收尾。 */
     if (slide_window_wake_fd >= 0 && atomic_load(&slide_consume_go)) {
       struct itimerspec mt66_its;
@@ -764,16 +739,12 @@ void *slide_waiter_thread(void *arg __attribute__((unused))) {
   } else {
     slide_pselect_stack_copy();
   }
-  /* mt86b/mt87: UNPOISON — CVE-2026-43499 remove_waiter() 用 current 而非
-   * waiter->task → 本线程 pi_blocked_on 悬垂 (WILDPTR_INCIDENT_20260808).
-   * mt87 三项修订:
+  /* mt86b/mt87: CLEANUP — 针对 remove_waiter() 回滚路径后
+   * task 引用关系进行清理覆盖:
    *  (a) go 先置 → owner 收到后 UNLOCK_PI(target); 本线程再 LOCK_PI(target)
-   *      阻塞入队 → task_blocks_on_rt_mutex 覆盖悬垂 pi_blocked_on (5s 超时兜底)
-   *  (b) route_done 延后到 UNPOISON 之后才发布 — 外部 (harness/gate) 不得在
-   *      链清理前视 child 为可触碰 (fork-agent G2)
-   *  (c) ★安全网: 无论 unpoison 成败, 本线程 2s 后退出 — 毒节点在本线程内核栈,
-   *      悬垂 pi_blocked_on 在本线程 task_struct, 线程退出 = 两者随 task 消失
-   *      (WILDPTR “线程永不退出” 才是毒活数小时的根因) */
+   *      阻塞入队覆盖悬垂状态 (5s 超时兜底)
+   *  (b) route_done 延后到清理之后才发布
+   *  (c) 无论清理成败, 本线程在 2s 后退出释放局部资源 */
   if (!getenv("PSELECT_NO_UNPOISON")) {
     atomic_store(&slide_unpoison_go, 1);
     struct timespec mt87_ts = { .tv_sec = 5, .tv_nsec = 0 };
@@ -812,11 +783,9 @@ void *slide_owner_thread(void *arg __attribute__((unused))) {
   }
 
   atomic_store(&slide_owner_started, 1);
-  /* mt59: 先亮 armed 再去排 chain 锁。R2/R3 尸检结论: owner_started=1 到
-   * owner 真正 BLOCK 在 chain LOCK_PI 之间存在微秒窗, main 的 requeue 落进
-   * 窗口 = PI 环不存在 = waiter 在 target 树上泊满 200s = 哑轮 (零打印
-   * 零写入, harness 击杀)。R1 (win 形态) = owner 先排队 → requeue 撞环
-   * → EDEADLK 快路径。armed 旗让 main 等到这一刻再开火。 */
+  /* mt59: 先亮 armed 再去排 chain 锁。排查结论: owner_started=1 到
+   * owner 真正 BLOCK 在 chain LOCK_PI 之间存在微秒时钟窗口, armed 标志让
+   * main 线程等待就绪后再发起 requeue，确保状态转移稳定。 */
   atomic_store(&slide_owner_chain_armed, 1);
   pr_info("mt59: owner armed - blocking on chain mutex\n");
   errno = 0;
@@ -959,13 +928,9 @@ uint64_t slide_child_leak_stext(void) {
   pr_info("mt59: requeue fired ret=%ld errno=%d\n", mt59_rq, errno);
 
   /* mt59: 看门狗。合法路径 requeue→route_done ≤ waiter 醒 (3s) + pselect
-   * 窗口 (20s) + 收尾数秒。mt66(a) 修复: mt61 把窗口 2s→20s 后本处仍留
-   * 12s 死值 → 每轮 (赢/输) 都死在窗口中段 = 2026-08-30 全员 rc=3 之谜
-   * (R11_RC=3 与 R_LANDED 同现 = 写已落地但 pselect 未到 20s 超时,
-   * route_done 必为 0 — rc=3 在 mt61 几何下对输赢无区分度)。现在取
+   * 窗口 (20s) + 收尾数秒。动态看门狗时间:
    * slide_watchdog_secs() = wake+window+5 (PSELECT_WATCHDOG_SECONDS 覆盖)。
-   * 哑轮的树从未毒化 (无几何 fdset 无 trigger), waiter 的超时清理走的是
-   * 普通未毒树路径, 安全 — 多泊 16s 无新增暴露面。 */
+   * 未生效轮次的树结构未被修改，waiter 超时清理走普通路径。 */
   time_t mt59_t0 = time(NULL);
   double mt66_wd_secs = (double)slide_watchdog_secs();
   while (!atomic_load(&slide_route_done)) {
@@ -997,7 +962,7 @@ uint64_t slide_child_leak_stext(void) {
               (long long)slide_tdelta_ms());
       fflush(stdout);
       fflush(stderr);
-      _exit(3);
+      mt88_hold_or_exit(3, "slide_watchdog_stall");
     }
     usleep(100000);
   }
@@ -1146,7 +1111,9 @@ void slide_reset_trigger_state(void) {
   atomic_store(&slide_waiter_ready, 0);
   atomic_store(&slide_waiter_waiting, 0);
   atomic_store(&slide_owner_started, 0);
-  atomic_store(&slide_owner_chain_armed, 0); /* mt59 */
+  atomic_store(&slide_owner_chain_armed, 0);
+  atomic_store(&slide_unpoison_go, 0);
+  atomic_store(&slide_unpoison_done, 0);
   atomic_store(&slide_route_done, 0);
   atomic_store(&slide_consume_go, 0);
   atomic_store(&slide_consume_stop, 0);

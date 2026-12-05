@@ -1,6 +1,8 @@
 #pragma once
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <sched.h>
 #include <time.h>
 #include <stdlib.h>

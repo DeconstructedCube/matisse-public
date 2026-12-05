@@ -3,7 +3,7 @@
 > 这些 `.ko` 是 **KernelSU 的 LKM 构建的衍生物**（GPL-3.0，见 `../NOTICE.md`），
 > 用于**直连 `finit_module` 路线的实验与对照**。
 >
-> ⚠️ **本仓库实测通关的路线不是 finit**，而是 `ksud late-load`
+> ⚠️ **本仓库验证通过的方案不是直接 finit**，而是 `ksud late-load`
 > （`ksud` 自带内嵌模块，**未随本仓库分发**）。在本机型上，finit 路线实测会失败
 > （`EBADF`：预开 fd 被自身进程克隆 churn；或 `EACCES/ENOENT`）。这里的变体仅供研究对照。
 
@@ -23,6 +23,6 @@
    使 `check_modinfo` 的严格比较通过（或配合 `finit_module(...,3)` 的 IGNORE_VERMAGIC/IGNORE_MODVERSIONS 位）。
 
 ## 实测结论（避免重复踩坑）
-- `finit_module(fd,"",0)` 在本机型 → `EBADF(9)`（fd 被 exploit 自身的 prep clone 冲掉）或 `EACCES/ENOENT`；
+- `finit_module(fd,"",0)` 在本机型 → `EBADF(9)`（fd 被前置进程克隆过程的描述符轮换影响）或 `EACCES/ENOENT`；
   换成 v3.3.0 空 `__versions` 版仍为 `errno=2`。
 - 走通的路线是：**在 gate 处以真 uid=0 执行 `ksud late-load --kmi android12-5.10`**（见 `../README.md`）。

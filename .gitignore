@@ -56,3 +56,5 @@ CVE-2026-43499_ref/
 .adb/
 .env
 *.local
+payload_src/**/build/
+bin/

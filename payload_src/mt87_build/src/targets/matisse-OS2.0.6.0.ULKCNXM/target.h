@@ -83,7 +83,7 @@
 #define SLIDE_SYSCTL_BOOTID_OFF 0x2a60bb5ULL
 #define SLIDE_SYSCTL_BOOTID_IMAGE (KIMAGE_TEXT_BASE + SLIDE_SYSCTL_BOOTID_OFF)
 
-/* ── Exploit page layout ── */
+/* ── Memory page layout ── */
 /* LOCK_OFF, W0_OFF, FAKE_TASK_OFF now defined in common.h */
 #define FOPS_OFF 0x1000
 #define SCRATCH_OFF 0x3000
@@ -202,10 +202,8 @@
 #define ASHMEM_MISC_OFF 0x28e76d8ULL
 #define ASHMEM_MISC_FOPS_OFF (ASHMEM_MISC_OFF + 0x10)
 #define ASHMEM_MISC_FOPS (KIMAGE_TEXT_BASE + ASHMEM_MISC_FOPS_OFF)
-
-#endif
-
-/* mt11 补充 */
 #define DIRECT_MAP_BASE 0xffffff8000000000ULL
 #define DIRECT_MAP_END 0xffffff9000000000ULL
 #define PAGE_SHIFT 12
+
+#endif

@@ -4,7 +4,7 @@
 # 用法（两条路径跑同一个文件，结果才可比）：
 #   adb shell sh /data/local/tmp/sched_probe_device.sh            # adb 路径
 #   ./rish -c 'sh /data/local/tmp/sched_probe_device.sh'          # rish 路径（Termux 内）
-# 注意: 微基准的 $i 必须用单引号保护, 否则被外层 shell 提前展开成空 (ASK2 脚本的坑)。
+# 注意: 微基准的 $i 必须用单引号保护, 否则会被外层 shell 提前展开。
 
 echo "==== A. 探针自身 ===="
 echo "pid=$$ uid=$(id -u) domain=$(cat /proc/self/attr/current 2>/dev/null)"

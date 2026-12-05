@@ -1,7 +1,9 @@
 #ifndef COMMON_H
 #define COMMON_H
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #define __ARM 1
 
 #include "offset.h"
@@ -474,10 +476,10 @@ int patch_cred_identity(int fd, uintptr_t cred);
 int patch_cred_sid(int fd, uintptr_t cred);
 int patch_cred_object(int fd, uintptr_t cred);
 int install_android_root(int fd);
-
-#endif
 int slide_v37_trigger(void);
 void slide_reset_trigger_state(void);
 uint64_t slide_read_boot_id(void);
 uintptr_t perf_find_task(void);
-extern uintptr_t g_perf_cred_cand;  /* mt40 */
+extern uintptr_t g_perf_cred_cand;
+
+#endif

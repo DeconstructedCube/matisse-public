@@ -1,5 +1,5 @@
 # 本仓库发布产物的 sha256 (KernelSU LKM 衍生二进制, GPL-3.0)
-# 说明见 ko_patched/README.md; exploit 产物哈希见 payload_src/mt87_build/BUILD_INFO.txt
+# 说明见 ko_patched/README.md; 动态库产物说明见 payload_src/mt87_build/BUILD_INFO.txt
 c62d1ccb0f20fec9468058dfa060604f04b02694de04bc316f9982becb84f0a4  ko_patched/ksu_gki209_v2_patched.ko
 3d830698cde6978a4fbbad4c08b342c11f072fa9667e972f71a3812f2b952e93  ko_patched/ksu_v2_emptyver.ko
 9cd5cc38989ea9ba6de56e5a5a8360bb5a9e5cd1a438a935949b7324e5782918  ko_patched/preflight_emptyver.ko

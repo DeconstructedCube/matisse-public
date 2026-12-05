@@ -1,6 +1,8 @@
 #pragma once
 
-#define _GNU_SOURCE  
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>  
@@ -36,16 +38,34 @@
 #define COLOR_YELLOW "\033[33m"
 #define COLOR_DEFAULT "\033[0m"
 
+static inline __attribute__((noreturn)) void mt88_hold_or_exit(int code, const char *where)
+{
+    if (getenv("PSELECT_HOLD")) {
+        printf("[*] mt88: HOLD engaged - parking forever at %s (rc=%d, pid=%d)\n",
+               where, code, (int)getpid());
+        fflush(stdout);
+        fflush(stderr);
+        for (;;) {
+            sleep(3600);
+        }
+    }
+    _exit(code);
+}
+
 #define SYSCHK(x) ({ \
         typeof(x) __res = (x); \
-        if (__res == (typeof(x))-1) \
+        if (__res == (typeof(x))-1) { \
             pr_error("SYSCHK(" #x "): %m\n"); \
+            mt88_hold_or_exit(-1, "SYSCHK"); \
+        } \
         __res; \
     })
 #define SYSCHK_pr(x, fmt) ({ \
         typeof(x) __res = (x); \
-        if (__res == (typeof(x))-1) \
+        if (__res == (typeof(x))-1) { \
             pr_error(fmt); \
+            mt88_hold_or_exit(-1, "SYSCHK_pr"); \
+        } \
         __res; \
     })
 
@@ -68,7 +88,6 @@
 #ifdef ANDROID_APP_NO_LKM
 #define pr_error(fmt, ...) do { \
         __android_log_print(ANDROID_LOG_ERROR, "google_poc_app", "[!] %s:%d " fmt, __FILE__, __LINE__, ##__VA_ARGS__); \
-        exit(-1); \
     } while (0)
 #define pr_warning(fmt, ...) do { \
         __android_log_print(ANDROID_LOG_WARN, "google_poc_app", "[-] %s:%d " fmt, __FILE__, __LINE__, ##__VA_ARGS__); \
@@ -82,7 +101,6 @@
 #else
 #define pr_error(fmt, ...) do { \
         printf(COLOR_RED "[!] %s:%d " COLOR_DEFAULT fmt, __FILE__, __LINE__, ##__VA_ARGS__); \
-        exit(-1); \
     } while (0)
 #define pr_warning(fmt, ...) do { \
         printf(COLOR_RED "[-] %s:%d " COLOR_DEFAULT fmt, __FILE__, __LINE__, ##__VA_ARGS__); \
@@ -98,7 +116,6 @@
 #ifdef ANDROID_APP_NO_LKM
 #define pr_error(fmt, ...) do { \
         __android_log_print(ANDROID_LOG_ERROR, "google_poc_app", "[!] " fmt, ##__VA_ARGS__); \
-        exit(-1); \
     } while (0)
 #define pr_warning(fmt, ...) do { \
         __android_log_print(ANDROID_LOG_WARN, "google_poc_app", "[-] " fmt, ##__VA_ARGS__); \
@@ -112,7 +129,6 @@
 #else
 #define pr_error(fmt, ...) do { \
         printf(COLOR_RED "[!] " COLOR_DEFAULT fmt, ##__VA_ARGS__); \
-        exit(-1); \
     } while (0)
 #define pr_warning(fmt, ...) do { \
         printf(COLOR_RED "[-] " COLOR_DEFAULT fmt, ##__VA_ARGS__); \

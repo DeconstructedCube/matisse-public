@@ -1,115 +1,70 @@
-# matisse-public — Redmi K50 Pro (MT6983) / kernel 5.10.209 提权与 KernelSU 装载记录
+# matisse-public — Redmi K50 Pro (MT6983 / Linux 5.10.209) Kernel Module Loader & KernelSU Late-Load
 
-> **English TL;DR** — A fully documented, from-scratch writeup + toolkit for obtaining `uid=0` with a
-> kernel SID on a **Redmi K50 Pro (matisse, MediaTek MT6983, kernel 5.10.209)** and loading **KernelSU via
-> LKM late-load**, without unlocking the bootloader. Full source is published on purpose: a root tool you
-> cannot audit is a root tool you should not trust.
+针对 **Redmi K50 Pro (`matisse`, MediaTek Dimensity 9000 / MT6983, Linux `5.10.209-android12-9`)** 在未解锁 Bootloader 环境下的本地内核凭证配置与 **KernelSU LKM `late-load`** 装载套件（纯 Android Termux + Shizuku 方案）。
+---
+
+## 一、工作原理
+
+1. **基址偏移测算**：利用 `KernelSnitch` futex 哈希侧信道测量内核线性映射与镜像偏移。
+2. **Stage R (`real_cred` 配置)**：通过 `pselect` `fd_set` 内存排布与 `rt_mutex_adjust_prio_chain` 链遍历，将目标子进程的 `task->real_cred` 指向 `init_cred`（获取全部能力位 `CapEff=000001ffffffffff`）。
+3. **Stage E5 (SELinux 状态调整)**：将内核 `selinux_state.enforcing` 置零，切换至 Permissive 状态。
+4. **Stage C (`cred` 配置与模块装载)**：配置目标子进程的 `task->cred = init_cred`，在 `uid=0` 生效时自动拉起 `/data/local/tmp/ksu_go.sh`，修补 SELinux 策略并通过 `ksud late-load`（或 `insmod` 回退）加载 KernelSU LKM。
+5. **进程常驻保护 (`PSELECT_HOLD=1`)**：常驻进程保持挂起，不调用 `_exit()` 释放重构的页表与结构体，规避 `lock_page_memcg` / `page_remove_rmap` 异常退出；同时切勿向持有 `init_cred` 的挂起进程发送 `SIGKILL`（避免触发系统保护机制终止）。
 
 ---
 
-## 为什么把源码全部公开
+## 二、环境要求与适用边界
 
-这个仓库做的事是 **提权**。任何"能给你 root"的闭源工具，都应当被怀疑：
-它同样能悄悄做别的事，而你无法验证。所以我们**主动公开全部源码、日志格式、失败过程与复现步骤**，
-包括：
-
-- 完整的 exploit 源码（`payload_src/`）—— 你可以逐行读、自己编译、比对哈希
-- 全部脚本与判据（`tools/`、`ksu_persist.sh`）—— 包括**失败的那些尝试**
-- 真实的内核 panic 摘录（`evidence/`）—— 证明我们遇到的崩机与其根因
-  - 构建配方与产物哈希（`payload_src/mt87_build/BUILD_INFO.txt`、`SHA256SUMS`）—— 供你比对
-- 明确的**适用边界与免责声明**（见下）
-
-**不包含**：任何设备标识（序列号 / MAC）、个人数据。第三方派生代码的来源与许可**逐条列在 [`NOTICE.md`](NOTICE.md) 与 [`payload_src/PROVENANCE.md`](payload_src/PROVENANCE.md)**。
+- **严格限定机型与内核**：仅适用于 **Redmi K50 Pro (`matisse`)** + **`5.10.209-android12-9-*`**（如 HyperOS `OS2.0.6.0.ULKCNXM`）。脚本内置硬件与内核版本门禁，非目标设备会自动拒绝执行内核写入。
+- **运行环境**：
+  - **Termux**（已安装 `clang`, `make`）
+  - **Shizuku**（已启动服务，并将 `rish` 与 `rish_shizuku.dex` 导出至 `~/`）
+  - **KernelSU 管理器**（v3.3.0，用于提供 `ksud` 及管理 root 权限）
 
 ---
 
-## 成果（可复核）
+## 三、使用方法（Termux）
 
-| 项 | 实测证据 |
-|---|---|
-| `uid=0` | `su -c id` → `uid=0(root) gid=0(root) groups=0(root)` |
-| **kernel SID** | 同一行的 `context=u:r:ksu:s0` |
-| **KernelSU 已加载** | `/proc/modules` → `kernelsu … - Live` |
-| 装载器日志 | `/data/local/tmp/ksu_go.log` → `uid=0` / `load_policy rc=0` / `late-load rc=0` / `modules: 1` |
-| 设备未崩机 | 全程同一 `boot_id`，`uptime` 连续增长 |
-
-完整战报：[WIN_20261003_1620_uid0_kernelsu.md](WIN_20261003_1620_uid0_kernelsu.md)
-
-  > **核验**：本仓库发布产物的哈希见 [`SHA256SUMS`](SHA256SUMS)；exploit 产物的构建配方与期望 sha256 见
-  > [`payload_src/mt87_build/BUILD_INFO.txt`](payload_src/mt87_build/BUILD_INFO.txt)。若你不信任任何二进制，请只使用源码自行编译。
-
----
-
-## 它做了什么（高层）
-
-1. **R 轮**：在 `pselect` 的 `fd_set` 上做堆布局，配合 `rt_waiter` 释放后的悬垂 `pi_blocked_on`
-   触发 `rt_mutex_adjust_prio_chain` 走链，落到一个受控写入（写 `task->real_cred`）。
-2. **E5 轮**：把 SELinux 的 enforcing 清零（Per-Android 的 `enforcing-8` 写），进入 Permissive。
-3. **C 轮**：写 `task->cred`（真正的 uid=0 + kernel SID）。
-4. **gate 分支**（本仓库的关键补丁）：在**真正拿到 uid=0** 的那一刻，
-   `system("sh /data/local/tmp/ksu_go.sh &")` —— 用官方 userspace 装载器 `ksud late-load`
-   把 KernelSU 装进内核（绕开 `finit_module` 的 fd 被 churn / SELinux 拒绝问题）。
-5. **HOLD**（`PSELECT_HOLD=1`）：持毒进程**永不退出**（否则 `_exit → mm teardown → lock_page_memcg`
-   必崩；而它此时 `cred == init_cred`，被 SIGKILL 还会引发 `Attempted to kill init` panic）。
-
----
-
-## 快速开始
-
-### 在电脑上（USB adb 驱动，最完整）
+### 1. 环境与编译自检（零内核写入）
 
 ```bash
-git clone https://github.com/ihamn/matisse-public.git && cd matisse-public
-# 依赖：adb（自备 platform-tools）、bash、一部已开启 USB 调试的 matisse
-bash tools/win_loop.sh 12     # 连抽最多 12 轮，命中判据即停手
-# 注意: 电脑侧需要自备 adb (Google platform-tools), 本仓库不分发
-# 判据：/proc/modules 出现 kernelsu  或  /data/local/tmp/ksu_go.log 里 late-load rc=0
+bash ksu_persist.sh --preflight
 ```
 
-### 在手机上（Termux + Shizuku，无需电脑）
+该命令会自动校验 Shizuku (`rish`) 连通性、目标机型/内核版本，并在 `payload_src/mt87_build` 下使用 Termux `clang` 编译 `preload.so`。
 
-见 [TERMUX_ONE_ROUND_HOWTO.md](TERMUX_ONE_ROUND_HOWTO.md)：
-
+### 2. 执行模块装载流程
 ```bash
-bash tools/termux_one_round.sh     # 只在当前 boot 内跑一轮; 绝不自己重启
+bash ksu_persist.sh
 ```
 
-> 注意：Termux 是普通 App 身份，**必须**通过 Shizuku 的 `rish` 拿到 shell 身份才能开火 ✓
+（或调用兼容入口 `bash tools/termux_one_round.sh`）
+
+- 若当前 boot 已加载 `kernelsu` 模块，脚本会直接提示并退出（传入 `--force` 可强制重跑）。
+- 单轮耗时约 6–10 分钟（含 Stage R 20s 窗口、285s 线程退场等待、Stage E5 以及 Stage C 45s 窗口）。
+- 若未命中或中途需要重跑，请**先手动重启手机**后再执行下一轮，切勿 `kill -9` 残留的 `sleep 180` 挂起进程。
 
 ---
 
-## 目录结构
+## 四、目录结构
 
-```
-ksu_persist.sh              主驱动：部署/体检/R/E5/C/ksud/取证（含全部判据与安全阀）
-tools/                      编排与取证工具（连抽、尸检、pstore 抢占、Termux 入口等）
-payload_src/mt87_build/     exploit 源码（C）与构建信息（含 kernel target 偏移）
-ko_patched/                 KernelSU LKM 变体（GPL-3.0 衍生，见 NOTICE）
-evidence/                   脱敏后的真实内核 panic 摘录（pc / Call trace / Kernel Offset）
-SHA256SUMS                  本仓库发布产物的 sha256
-SECURITY.md                 安全、副作用与披露
-payload_src/PROVENANCE.md   payload_src 的逐文件来源
+```text
+ksu_persist.sh              主执行脚本（环境门禁 / 自动构建 / 部署 / R -> E5 -> C -> KSU 装载）
+payload_src/mt87_build/     核心动态库源码与 Makefile（支持 Termux clang 原生直接编译）
+ko_patched/                 适配 5.10.209 (android12-5.10) 的 KernelSU LKM 模块变体
+tools/
+  termux_one_round.sh       ksu_persist.sh 的快捷调用入口
+  ksu_go.sh                 uid=0 达成后由 preload.so 自动触发的策略修补与 ksud 装载脚本
+  fdshield.sh               文件描述符占位脚本（保护低号 FD 3..60 不被内部 pipe/clone 冲掉）
+  pstore_grab.sh            通过 Shizuku 提取 /sys/fs/pstore 崩溃日志
+  elfinspect.py             静态检查 .ko 模块 ELF 段表与 modinfo
+  sched_probe_device.sh     设备端 cgroup 与调度延迟探测脚本
+evidence/                   历史内核异常日志摘录
 ```
 
 ---
 
-## 适用边界（重要）
+## 五、许可与免责声明
 
-- **机型/内核**：Redmi K50 Pro（matisse / MT6983）+ **5.10.209**（`5.10.209-android12-9-…`）。
-  **其它内核版本几乎必然失败甚至变砖**。
-- **前提**：设备是你自己的、已开启 USB 调试 / Shizuku；**无需解锁 bootloader**。
-- **稳定性**：R/C 两步存在**结构性概率崩机**（伪页在 rmap/memcg 回收路径被解引用等，见 `evidence/`）。
-  崩机会自动重启，**一般不损坏数据**，但请自行评估风险。
-  - **副作用（务必知情）**：拿到 root 后，载荷会 ① 往 `/apex/com.android.virt/bin/su` 安装 su 守护进程；
-  ② **替换当前壁纸**（原图备份到 `/data/system/users/0/wallpaper_orig`）；③ 把 SELinux 置为 Permissive；
-  ④ 把主机名改为 `glroot`。详见 [`SECURITY.md`](SECURITY.md)。
-- **持久化**：LKM late-load 是**每 boot 一次**；重启后需重跑。真正的开机持久化需要刷入修补过的
-  boot 镜像（即需要解锁 bootloader），本仓库不提供、也不建议。
-
-## 免责声明 / 许可
-
-- 仅供**自有设备的安全研究与学习**。请勿用于未授权设备；由此产生的任何后果由使用者自负。
-- 本仓库以 **GPL-3.0** 发布；其中 KernelSU 及其衍生二进制（`ko_patched/`）遵循 KernelSU 的
-  **GPL-3.0** 许可，版权归 KernelSU 项目所有（见 `NOTICE`）。
-- 第三方项目（如 GhostLock、CyberMeowfia 的研究仓库）**未包含**在本仓库中；如需请自行获取并遵守其许可。
-- 若你是相关厂商的安全团队，或你是被引用项目的作者并希望协调披露/更正归属，请开 issue（见 [`SECURITY.md`](SECURITY.md)）。
+- 本项目仅供自有设备的安全研究与学习使用，请勿用于未授权设备。
+- 仓库遵循 **GPL-3.0** 许可（详见 [`LICENSE`](LICENSE)、[`NOTICE.md`](NOTICE.md)、[`SECURITY.md`](SECURITY.md) 及 [`payload_src/PROVENANCE.md`](payload_src/PROVENANCE.md)）。
