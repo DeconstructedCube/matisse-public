@@ -180,7 +180,8 @@ fi
 # ── 5. Pre-Execution Residue & System Health Check ──
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock 2>/dev/null || true
 
-RESIDUE_PIDS="$(rsh "pgrep -f 'sleep 180' 2>/dev/null || true" 15 || true)"
+RESIDUE_CMD='for p in $(pgrep -x sleep 2>/dev/null); do cl=$(tr "\0" " " < /proc/$p/cmdline 2>/dev/null || true); case "$cl" in *"/system/bin/sleep 180"*|"sleep 180"*) echo "$p" ;; esac; done'
+RESIDUE_PIDS="$(rsh "$RESIDUE_CMD" 15 || true)"
 RESIDUE_PIDS="$(printf '%s' "$RESIDUE_PIDS" | tr '\n' ' ')"
 if [ -n "${RESIDUE_PIDS// /}" ]; then
   die "Found parked resident process(es) from a previous run (PIDs: $RESIDUE_PIDS). Do NOT kill them (holding init_cred); reboot the phone before running a new round."
